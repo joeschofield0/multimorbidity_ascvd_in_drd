@@ -1,0 +1,353 @@
+---
+title: "50-ising"
+author: "JS"
+date: "2026-03-30"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+# Libraries
+knitr::opts_chunk$set(echo = TRUE)
+library(dplyr)
+library(IsingFit)
+library(qgraph)
+library(igraph)
+library(bootnet)
+library(NetworkComparisonTest)
+
+# Load prescribing data and split into:
+#	 All patients
+#	 Those with, and those without, atherosclerotic cardiovascular disease (ascvd)
+
+pis5_binary <- read.csv("pis5_wide_binary.csv") %>% 
+  select(-"X") %>% 
+  rename_with(~ stringr::str_remove(., "^X"))
+
+data_split <- list(
+  all = pis5_binary %>%  select(-c(patient_id, ascvd)),
+  no_ascvd = pis5_binary %>% filter(ascvd == 0) %>% select(-c(patient_id, ascvd)),
+  ascvd = pis5_binary %>% filter(ascvd == 1) %>% select(-c(patient_id, ascvd))
+)
+```
+
+```{r model}
+# Run network analysis model on each group
+models <- list(
+  all = IsingFit(data_split$all, family = "binomial", AND = TRUE, gamma = 0.25,plot = FALSE),
+  no_ascvd = IsingFit(data_split$no_ascvd, family = "binomial", AND = TRUE, gamma = 0.25,plot = FALSE),
+  ascvd = IsingFit(data_split$ascvd, family = "binomial", AND = TRUE, gamma = 0.25,plot = FALSE)
+)
+
+adj_matrices <- list(
+  all = models$all$weiadj,
+  no_ascvd = models$no_ascvd$weiadj,
+  ascvd = models$ascvd$weiadj
+)
+
+# NETWORK METRICS
+
+# Node metrics
+# Most informative for Ising model:
+#     Strength (sum of absolute edge weights)
+#     Expected Influence (sum of edge weights)
+
+get_centrality_table <- function(adj_mat,group_name) {
+  centrality_auto(adj_mat)$node.centrality %>% 
+    as_tibble(rownames = "BNF_category") %>% 
+    mutate(Group = group_name) %>% 
+    select(Group, BNF_category, everything())
+}
+
+node_metrics_table <- purrr::imap_dfr(adj_matrices, get_centrality_table)
+
+print(node_metrics_table)
+write.csv(node_metrics_table, "node_metrics_table.csv",
+          row.names = FALSE)
+
+# Global network metrics
+get_global_metrics <- function(adj_mat, group_name) {
+  # Density = % of possible edges that are non-zero
+  n_nodes <- ncol(adj_mat)
+  possible_edges <- (n_nodes * (n_nodes - 1)) / 2
+  actual_edges <- sum(adj_mat[lower.tri(adj_mat)] != 0)
+  density <- actual_edges / possible_edges
+  
+  # Global strength = sum of abs vals of all unique edges
+  global_strength <- sum(abs(adj_mat)) / 2
+  
+  tibble(
+    Group = group_name,
+    Nodes = n_nodes,
+    Edges_Count = actual_edges,
+    Density = round(density, 3),
+    Global_Strength = round(global_strength, 3)
+  )
+}
+
+global_metrics_table <- purrr::imap_dfr(adj_matrices, get_global_metrics)
+
+print(global_metrics_table)
+write.csv(global_metrics_table, "global_metrics_table.csv",
+          row.names = FALSE)
+```
+
+```{r community_detection}
+# Function to get Leiden communities from adj matrix
+get_leiden <- function(adj_mat) {
+  g <- graph_from_adjacency_matrix(adj_mat, mode = "undirected", weighted = TRUE)
+  comm <- cluster_leiden(g, objective_function = "modularity", weights = abs(E(g)$weight))
+  return(comm$membership)
+}
+
+communities <- list(
+  all = get_leiden(adj_matrices$all),
+  no_ascvd = get_leiden(adj_matrices$no_ascvd),
+  ascvd = get_leiden(adj_matrices$ascvd)
+)
+
+write.csv(communities, "communities.csv",
+          row.names = FALSE)
+```
+
+```{r nct, eval=FALSE, include=FALSE}
+# save the NCT object as RData object
+# load using: nct_res <- readRDS("nct_res.rds")
+
+# NCT with 5000 permutations
+test.edges = TRUE allows us to see specific edge diffs for (c)
+
+set.seed(1706)
+nct_res <- NCT(data_split$ascvd,
+               data_split$no_ascvd,
+               it = 5000,            # 5000 iterations for PhD and publication
+               binary.data = TRUE,
+               test.edges = TRUE,
+               p.adjust.methods = "BH"
+               )
+
+saveRDS(nct_res, file = "nct_res.rds")
+```
+
+``` {r nct_metrics}
+# Load nct object
+nct_res <- readRDS("nct_res.rds")
+
+
+# DIFFERENTIAL METRICS
+
+# NCT overall
+nct_summary <- tibble(
+  Test = c("Network structure invariance", "Global strength invariance"),
+  Statistic = c(nct_res$nwinv.real, nct_res$glstrinv.real),
+  p_value = c(nct_res$nwinv.pval, nct_res$glstrinv.pval)
+  )
+
+print(nct_summary)
+write.csv(nct_summary, "nct_summary.csv",
+          row.names = FALSE)
+
+# Edge-specific
+report_data <- as.data.frame(nct_res$einv.pvals)
+colnames(report_data)[colnames(report_data) == "p-value"] <- "p_adj"
+
+# extract directional diffs
+# nw1 is ascvd, nw2 is no)ascvd
+weight_diff_matrix <- nct_res$nw1 - nct_res$nw2
+
+report_data$Directional_Diff <- mapply(function(n1,n2) {
+  weight_diff_matrix[n1, n2]},
+  report_data$Var1, report_data$Var2)
+
+edge_comparison_report <- report_data %>% 
+  select(-'Test statistic E') %>% 
+  arrange(p_adj)
+
+write.csv(edge_comparison_report,"edge_comparison_report.csv",
+          row.names = FALSE)
+
+rm(report_data)
+```
+
+```{r visualise}
+# Generate all network to extract the Fruchterman-Reingold layout for all plots
+base_network <- qgraph(adj_matrices$all,
+                       layout = "spring",
+                       DoNotPlot = TRUE)
+
+fixed_layout <- base_network$layout
+
+# device
+png("network_plots2.png", res = 300,
+    width = 29.7, height = 21, units = "cm")
+
+# Set up 1x3 plotting window
+par(mfrow = c(1,3))
+
+# All
+qgraph(adj_matrices$all,
+       layout = fixed_layout,
+       groups = as.factor(communities$all),
+       palette = "pastel",
+       theme = "colorblind",
+       labels = colnames(data_split$all),
+       title = "(a) All decents"
+       )
+
+# ASCVD
+qgraph(adj_matrices$ascvd,
+       layout = fixed_layout,
+       groups = as.factor(communities$ascvd),
+       palette = "pastel",
+       theme = "colorblind",
+       labels = colnames(data_split$ascvd),
+       title = "(a) Decedents with identified ASCVD"
+       )
+
+# Difference
+
+# Calc raw diffs
+diff_matrix <- adj_matrices$ascvd - adj_matrices$no_ascvd
+
+# Threshold - keep edges that survived BH adjustment
+diff_matrix[nct_res$eing.padj > 0.05] <- 0
+
+qgraph(diff_matrix,
+       layout = fixed_layout,
+       palette = "pastel",
+       theme = "colorblind",
+       labels = colnames(data_split$all),
+       title = "(c) Differential (significant only)"
+       )
+
+dev.off()
+```
+
+```{r bootstrapping}
+# Convert subnets to bootnet objs
+net_all <- estimateNetwork(data_split$all, default = "IsingFit")
+net_ascvd <- estimateNetwork(data_split$ascvd, default = "IsingFit")
+net_no_ascvd <- estimateNetwork(data_split$no_ascvd, default = "IsingFit")
+
+# Run stratified bootstrap for edge weights and centrality
+boot_all <- bootnet(net_all, nBoots = 1000, type = "nonparametric")
+boot_ascvd <- bootnet(net_ascvd, nBoots = 1000, type = "nonparametric")
+boot_no_ascvd <- bootnet(net_no_ascvd, nBoots = 1000, type = "nonparametric")
+
+boot_summary_all <- summary(boot_all,
+                              statistics = c("edge", "intercept", "strength",
+                                             "closeness", "betweenness", "distance"))
+boot_summary_ascvd <- summary(boot_ascvd,
+                              statistics = c("edge", "intercept", "strength",
+                                             "closeness", "betweenness", "distance"))
+
+boot_summary_no_ascvd <- summary(boot_no_ascvd,
+                              statistics = c("edge", "intercept", "strength",
+                                             "closeness", "betweenness", "distance"))
+write.csv(boot_summary_all,
+          "boot_summary_all.csv",
+                    row.names = FALSE)
+write.csv(boot_summary_ascvd,
+          "boot_summary_ascvd.csv",
+          row.names = FALSE)
+write.csv(boot_summary_no_ascvd,
+          "boot_summary_no_ascvd.csv",
+          row.names = FALSE)
+
+
+
+# Generate centrality tables
+centrality_all <- centralityTable(net_all)
+centrality_ascvd <- centralityTable(net_ascvd)
+centrality_no_ascvd <- centralityTable(net_no_ascvd)
+
+write.csv(centrality_all,
+          "centrality_all.csv",
+          row.names = FALSE)
+write.csv(centrality_ascvd,
+          "centrality_ascvd.csv",
+          row.names = FALSE)
+write.csv(centrality_no_ascvd,
+          "centrality_no_ascvd.csv",
+          row.names = FALSE)
+
+saveRDS(boot_summary_all, file = "boot_summary_all.rds")
+saveRDS(net_all, file = "net_all.rds")
+
+# Plots
+# plot(boot_ascvd)
+# plot(boot_no_ascvd)
+```
+
+```{r plot_bootstrap_results}
+library(ggplot2)
+
+boot_summary_all  <- readRDS("boot_summary_all.rds")
+
+# 1 Bootstrapped Difference Test plot (everything)
+plot(boot_summary_all, labels = TRUE)
+
+# 2 Edge weights
+edge_summary <- boot_summary_all %>% 
+  filter(type == "edge") %>% 
+  mutate(abs_sample = abs(sample))
+
+ggplot(edge_summary, aes(x = reorder(id, sample),
+                               y = sample)) +
+  geom_point() +
+  geom_errorbar(aes(ymin = CIlower, ymax = CIupper), width = 0.2) +
+  coord_flip() +
+  theme_minimal() +
+  labs(x = "Edge ID", y = "Edge weight (95% CI)",
+       title = "Stability of edges")
+
+ggsave("boot_edge_stability.png",
+       width = 21, height = 29.7, units = "cm", dpi = 300)
+
+# 3 Node centrality
+# Case-dropping bootstrap
+# If rankings stay the same, even when 50% records dropped, centrality results are stable
+net_all <- readRDS("net_all.rds")
+
+
+boot_all_casedrop <- bootnet(net_all, nBoots = 1000, type = "case", statistics = c("strength", "expectedInfluence"))
+saveRDS(boot_all_casedrop, "boot_all_casedrop.rds")
+
+# Load object
+boot_all_casedrop <- readRDS("boot_all_casedrop.rds")
+
+# native plot
+plot(boot_all_casedrop, statistics = "expectedInfluence")
+
+# ggplot
+casedrop_plot_data <- plot(boot_all_casedrop, statistics = "expectedInfluence",
+                  copyData = TRUE)$data
+
+casedrop_plot_data$prop_retained <- casedrop_plot_data$nPerson / max(casedrop_plot_data$nPerson)
+
+casedrop_plot_data <- subset(casedrop_plot_data, type == "expectedInfluence")
+
+ggplot(casedrop_plot_data, aes(x = prop_retained, y = mean, group = type, color = type)) +
+  geom_line(size = 1) +
+  geom_point() +
+  geom_errorbar(aes(ymin = q2.5, ymax = q97.5), width = 0.02) +
+  geom_hline(yintercept = 0.7, linetype = "dashed", color = "blue") +
+  scale_x_reverse(labels = scales::percent) +
+  ylim(0,1) +
+  theme_minimal() +
+  labs(title = "Node centrality stability plot",
+       x = "\nProportion of cases retained",
+       y = "Stability correlation (average)\n",
+       caption = "Dashed line inicates CS-coefficient cutoff")
+
+ggsave("boot_node_centrality_plot.png",
+       width = 21, height = 14.8, units = "cm", dpi = 300)
+
+# Calc Correlation Stability coefficient
+ # max % cases that can be dropped such that corr bet original stability
+ # and subset centrality is > 0.7.
+corrstability_result <- corStability(boot_all_casedrop,
+                                     cor = 0.7, statistics = "all")
+
+write.csv(corrstability_result, "corestability_result.csv",
+          row.names = FALSE)
+```
